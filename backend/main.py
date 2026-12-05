@@ -376,12 +376,7 @@ async def discover_videos(request: DiscoverVideosRequest):
             videos=videos,
             message=f"Fetched {len(videos)} latest videos for {channel_info.channel_name}.",
         )
-    except YouTubeAuthenticationError as e:
-        logger.warning(
-            f"YouTube authentication required for {request.source_input}: {e}"
-        )
-        raise HTTPException(status_code=503, detail=str(e)) from e
-    except (ValueError, RuntimeError, OSError) as e:
+    except Exception as e:
         logger.error(f"Failed to discover videos for {request.source_input}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -5,10 +5,9 @@ Uses opentube for public metadata and youtube-transcript-api for transcripts.
 
 import io
 import re
-import time
-from contextlib import redirect_stdout
-from datetime import datetime, timezone
-from typing import Any
+import tempfile
+from datetime import datetime
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 import opentube
@@ -133,35 +132,61 @@ class YouTubeService:
     """Service for interacting with YouTube content."""
 
     VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
-
-    def __init__(self, title_translator=None) -> None:
-        """Initialize retry configuration for YouTube calls."""
-        self.max_retries = int(settings.youtube_max_retries)
-        self.retry_delay = float(settings.youtube_retry_backoff_seconds)
-        self.max_retry_delay = float(settings.youtube_retry_max_backoff_seconds)
-        self.title_translator = title_translator
-
-    def _normalize_title(self, title: str) -> str:
-        """Normalize a title to English if it's not already in English."""
-        if not title or title == "Unknown":
-            return title
+    
+    def __init__(self):
+        """Initialize YouTube service with yt-dlp options."""
+        self.ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "ignoreerrors": False,
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        }
+    
+    def extract_channel_id(self, url_or_id: str) -> str:
+        """
+        Extract channel ID from various YouTube URL formats or return ID directly.
         
-        # Pattern for non-English scripts: Arabic, Chinese, Japanese, Korean, Cyrillic, Thai
-        non_english_pattern = re.compile(
-            r"[\u0600-\u06FF\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF\u0400-\u04FF\u0E00-\u0E7F]"
-        )
+        Args:
+            url_or_id: YouTube channel URL or channel ID
+            
+        Returns:
+            Channel ID string
+            
+        Raises:
+            ValueError: If unable to extract channel ID
+        """
+        url_or_id = url_or_id.strip()
         
-        if not non_english_pattern.search(title):
-            return title
+        # Already a channel ID (starts with UC)
+        if re.match(r'^UC[\w-]{22}$', url_or_id):
+            return url_or_id
         
-        if self.title_translator:
-            try:
-                normalized = self.title_translator(title) or title
-            except Exception:
-                normalized = title
-        else:
-            normalized = title
-        return normalized
+        # Handle @username format
+        if url_or_id.startswith('@'):
+            return self._resolve_handle_to_channel_id(url_or_id)
+        
+        # URL patterns
+        patterns = [
+            # /channel/CHANNEL_ID
+            r'youtube\.com/channel/(UC[\w-]{22})',
+            # /@handle
+            r'youtube\.com/@([\w.-]+)',
+            # /c/customname or /user/username
+            r'youtube\.com/(?:c|user)/([\w.-]+)',
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, url_or_id)
+            if match:
+                extracted = match.group(1)
+                # If it's a channel ID, return it
+                if extracted.startswith('UC'):
+                    return extracted
+                # Otherwise it's a handle/username, resolve it
+                return self._resolve_handle_to_channel_id(f"@{extracted}")
+        
+        raise ValueError(f"Could not extract channel ID from: {url_or_id}")
 
     def detect_source_type(self, source_input: str) -> InputSourceType:
         """Detect whether the input refers to a channel or a single video."""
@@ -557,16 +582,28 @@ class YouTubeService:
     def _get_transcript_from_api(
         self,
         video_id: str,
-        languages: list[str],
-    ) -> str | None:
-        """Fetch transcript text using youtube-transcript-api."""
+        languages: list[str]
+    ) -> Optional[str]:
+        """
+        Fallback transcript fetch using youtube-transcript-api.
+
+        Args:
+            video_id: YouTube video ID
+            languages: Language codes to try
+
+        Returns:
+            Transcript text or None
+        """
         try:
-            transcript_items = self._run_with_retry(
-                f"fetch transcript for {video_id}",
-                lambda: YouTubeTranscriptApi().fetch(video_id, languages=languages),
+            # Correct method is fetch()
+            transcript_items = YouTubeTranscriptApi.fetch(
+                video_id,
+                languages=languages,
             )
             texts = [
-                item.text.strip() for item in transcript_items if item.text.strip()
+                item.get("text", "").strip()
+                for item in transcript_items
+                if item.get("text", "").strip()
             ]
             transcript = " ".join(texts).strip()
             if transcript:

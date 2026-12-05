@@ -94,38 +94,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("max_tokens_per_chunk", "MAX_TOKENS_PER_CHUNK"),
     )
     request_timeout: int = Field(
-        default=60, validation_alias=AliasChoices("request_timeout", "REQUEST_TIMEOUT")
-    )
-    llm_max_retries: int = Field(
-        default=3, validation_alias=AliasChoices("llm_max_retries", "LLM_MAX_RETRIES")
-    )
-    llm_retry_backoff_seconds: float = Field(
-        default=1.0,
-        validation_alias=AliasChoices(
-            "llm_retry_backoff_seconds", "LLM_RETRY_BACKOFF_SECONDS"
-        ),
-    )
-    llm_retry_max_backoff_seconds: float = Field(
-        default=8.0,
-        validation_alias=AliasChoices(
-            "llm_retry_max_backoff_seconds", "LLM_RETRY_MAX_BACKOFF_SECONDS"
-        ),
-    )
-    youtube_max_retries: int = Field(
-        default=3,
-        validation_alias=AliasChoices("youtube_max_retries", "YOUTUBE_MAX_RETRIES"),
-    )
-    youtube_retry_backoff_seconds: float = Field(
-        default=1.0,
-        validation_alias=AliasChoices(
-            "youtube_retry_backoff_seconds", "YOUTUBE_RETRY_BACKOFF_SECONDS"
-        ),
-    )
-    youtube_retry_max_backoff_seconds: float = Field(
-        default=6.0,
-        validation_alias=AliasChoices(
-            "youtube_retry_max_backoff_seconds", "YOUTUBE_RETRY_MAX_BACKOFF_SECONDS"
-        ),
+        default=60,
+        validation_alias=AliasChoices("request_timeout", "REQUEST_TIMEOUT")
     )
 
     # Processing Settings

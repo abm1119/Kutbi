@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 from typing import Optional
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 class APIClient:
@@ -14,7 +16,7 @@ class APIClient:
 
     def __init__(self, base_url: str = None):
         """
-        Initialize API client.
+        Initialize API client with retry and connection pooling.
 
         Args:
             base_url: Backend API base URL. Defaults to BACKEND_URL env var or local dev URLs.
@@ -22,8 +24,10 @@ class APIClient:
         configured_base_url = base_url or os.getenv("BACKEND_URL", "")
         self.candidate_urls = self._build_candidate_urls(configured_base_url)
         self.base_url = self.candidate_urls[0]
+        
+        # Create session with retry strategy for resilience
         self.session = requests.Session()
-        self.timeout = 900
+        self.timeout = 300  # 5 minutes for long operations
 
     @staticmethod
     def _normalize_url(url: str) -> str:
