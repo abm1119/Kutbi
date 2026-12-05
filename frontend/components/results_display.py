@@ -10,7 +10,9 @@ def _format_date(value: str | None) -> str:
     if not value:
         return "Unknown date"
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime("%b %d, %Y")
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime(
+            "%b %d, %Y"
+        )
     except ValueError:
         return value
 
@@ -36,10 +38,14 @@ def render_results(response: dict) -> None:
     summary = response.get("summary", {})
     total_time = response.get("total_processing_time_seconds", 0)
     total_tokens = summary.get("total_tokens", 0)
+    failed_results = [result for result in results if result.get("status") == "failed"]
+    skipped_results = [result for result in results if result.get("status") == "skipped"]
 
     st.markdown(":green-badge[Guide batch complete]")
     st.title(f"Guides from {channel_name}")
-    st.caption("A distilled collection of ideas, steps, and references ready to revisit.")
+    st.caption(
+        "A distilled collection of ideas, steps, and references ready to revisit."
+    )
     st.space("small")
 
     metric_data = [
@@ -50,12 +56,17 @@ def render_results(response: dict) -> None:
     ]
     cols = st.columns(4, vertical_alignment="center")
     for col, (label, value, icon) in zip(cols, metric_data):
-        with col:
-            with st.container(border=True):
-                st.caption(f"{icon} {label}")
-                st.metric(label, value, label_visibility="collapsed")
+        with col, st.container(border=True):
+            st.caption(f"{icon} {label}")
+            st.metric(label, value, label_visibility="collapsed")
 
     st.caption(f":material/token: {total_tokens:,} tokens used across this batch")
+    if failed_results or skipped_results:
+        with st.expander("Batch notes", expanded=False):
+            if failed_results:
+                st.warning("Some videos could not be fully processed. Review the cards below for details.", icon=":material/error:")
+            if skipped_results:
+                st.info("Some videos were skipped because a transcript was not available.", icon=":material/skip_next:")
     st.space("medium")
     st.markdown("### Your guides")
 
@@ -64,42 +75,55 @@ def render_results(response: dict) -> None:
 
 
 def render_video_result(result: dict) -> None:
-    """Render one compact guide result card."""
+    """Render an individual video result card."""
     status = result.get("status", "unknown")
-    title = result.get("video_title", "Unknown video")
+    title = result.get("video_title", "Unknown Video")
     views = result.get("views", 0)
+    video_url = result.get("video_url")
     published_at = result.get("published_at")
     duration_seconds = result.get("duration_seconds")
-    video_url = result.get("video_url")
     notion_url = result.get("notion_page_url")
+    total_tokens = result.get("total_tokens", 0)
     error = result.get("error")
-    proc_time = result.get("processing_time_seconds")
-    total_tokens = result.get("total_tokens")
+    proc_time = result.get("processing_time_seconds", 0)
+
+    if status == "success":
+        icon = "✅"
+        color = "green"
+    elif status == "failed":
+        icon = "❌"
+        color = "red"
+    else:  # skipped
+        icon = "⏭️"
+        color = "orange"
+
+    links: list[str] = []
+    if video_url:
+        links.append(f"[Watch video]({video_url})")
+    if notion_url:
+        links.append(f"[Open Notion guide]({notion_url})")
 
     with st.container(border=True):
-        col_main, col_meta = st.columns([3, 1], vertical_alignment="top")
+        col1, col2 = st.columns([3, 1])
 
-        with col_main:
-            st.markdown(f"**{title}**")
-            if status == "success":
-                st.badge("Ready", icon=":material/check:", color="green")
-            elif status == "failed":
-                st.badge("Needs attention", icon=":material/error:", color="red")
-            else:
-                st.badge("Skipped", icon=":material/remove_circle:", color="orange")
-
-            links = []
-            if video_url:
-                links.append(f"[Watch video]({video_url})")
-            if notion_url:
-                links.append(f"[Open Notion guide]({notion_url})")
+        with col1:
+            st.markdown(f"**{icon} {title}**")
+            st.caption(
+                f"Views: {views:,} | Published: {_format_date(published_at)} | Duration: {_format_duration(duration_seconds)}"
+            )
             if links:
                 st.caption(" · ".join(links))
-
             if error:
                 st.error(error, icon=":material/error:")
+            elif status == "success":
+                if notion_url:
+                    st.success("Guide generated and exported successfully.", icon=":material/check_circle:")
+                else:
+                    st.info("Guide generated, but no Notion page link was returned.", icon=":material/info:")
+            elif status == "skipped":
+                st.info("This video was skipped because no transcript was available.", icon=":material/skip_next:")
 
-        with col_meta:
+        with col2:
             st.caption(f":material/calendar_today: {_format_date(published_at)}")
             st.caption(f":material/schedule: {_format_duration(duration_seconds)}")
             st.caption(f":material/visibility: {views:,} views")
@@ -120,7 +144,9 @@ def render_video_selection(discovery_response: dict) -> list[str]:
         return []
 
     if source_type == "video":
-        st.caption(":material/play_circle: Single video detected. It is ready to process.")
+        st.caption(
+            ":material/play_circle: Single video detected. It is ready to process."
+        )
     else:
         st.caption(f":material/playlist_play: Latest uploads from {channel_name}")
 
@@ -163,7 +189,9 @@ def render_notion_links(results: list) -> None:
 
     with st.container(border=True):
         st.markdown("### :material/auto_stories: Notion pages created")
-        st.caption("Your guides are ready to return to whenever the idea becomes useful.")
+        st.caption(
+            "Your guides are ready to return to whenever the idea becomes useful."
+        )
         for result in successful:
             title = result.get("video_title", "Unknown")
             url = result.get("notion_page_url")

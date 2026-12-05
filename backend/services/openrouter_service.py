@@ -4,6 +4,7 @@ Generates structured Application Guides from video transcripts.
 """
 
 import json
+import random
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -17,6 +18,8 @@ from backend.utils.transcript_chunker import TranscriptChunker
 
 logger = get_logger(__name__)
 settings = get_settings()
+
+MAX_RETRY_RESPONSE_TOKENS = 16384
 
 
 @dataclass
@@ -48,6 +51,15 @@ class GuideSynthesisResult:
     token_usage: TokenUsage
 
 
+class _EmptyOpenRouterResponse(ValueError):
+    def __init__(self, finish_reason: str, refusal: Optional[str] = None):
+        self.finish_reason = finish_reason
+        detail = f"OpenRouter returned an empty response (finish_reason={finish_reason})"
+        if refusal:
+            detail += f": {refusal}"
+        super().__init__(detail)
+
+
 class OpenRouterService:
     """Service for LLM-based transcript synthesis using OpenRouter."""
 
@@ -62,8 +74,9 @@ class OpenRouterService:
         self.model = model or settings.openrouter_model
         self.base_url = settings.openrouter_base_url.rstrip("/")
         self.chunker = TranscriptChunker(max_tokens=settings.max_tokens_per_chunk)
-        self.max_retries = 3
-        self.retry_delay = 1.0
+        self.max_retries = int(settings.llm_max_retries)
+        self.retry_delay = float(settings.llm_retry_backoff_seconds)
+        self.max_retry_delay = float(settings.llm_retry_max_backoff_seconds)
 
     def synthesize_guide(
         self,
@@ -95,27 +108,39 @@ class OpenRouterService:
         max_tokens: int,
     ) -> tuple[str, TokenUsage]:
         """Call OpenRouter's OpenAI-compatible chat completions endpoint."""
-        response = requests.post(
-            f"{self.base_url}/chat/completions",
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        response = self._request_with_retries(
+            url=f"{self.base_url}/chat/completions",
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": settings.openrouter_site_url,
                 "X-Title": settings.openrouter_app_name,
             },
-            json={
-                "model": self.model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "response_format": {"type": "json_object"},
-            },
+            json_body=payload,
             timeout=settings.request_timeout,
+            provider_name="OpenRouter",
         )
-        response.raise_for_status()
         payload = response.json()
 
-        content = payload["choices"][0]["message"]["content"]
+        choices = payload.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("OpenRouter returned no completion choices")
+
+        choice = choices[0]
+        message = choice.get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            finish_reason = choice.get("finish_reason") or "unknown"
+            refusal = message.get("refusal")
+            raise _EmptyOpenRouterResponse(finish_reason, refusal)
+
         usage_data = payload.get("usage") or {}
         usage = TokenUsage(
             prompt_tokens=int(usage_data.get("prompt_tokens") or 0),
@@ -133,6 +158,107 @@ class OpenRouterService:
             usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
 
         return content, usage
+
+    def _request_with_retries(
+        self,
+        *,
+        url: str,
+        headers: dict,
+        json_body: dict,
+        timeout: int,
+        provider_name: str,
+    ) -> requests.Response:
+        """Send an LLM request with exponential backoff and readable errors."""
+        max_retry_delay = getattr(self, "max_retry_delay", self.retry_delay * 8)
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=json_body,
+                    timeout=timeout,
+                )
+                if response.status_code < 400:
+                    return response
+
+                detail = self._extract_error_detail(response)
+                if response.status_code in {429, 408, 500, 502, 503, 504} and attempt < self.max_retries - 1:
+                    wait_time = min(self.retry_delay * (2**attempt), max_retry_delay)
+                    jitter = random.uniform(0, 0.25)
+                    logger.warning(
+                        "%s request failed with %s on attempt %s/%s. Retrying in %.2fs",
+                        provider_name,
+                        detail,
+                        attempt + 1,
+                        self.max_retries,
+                        wait_time + jitter,
+                    )
+                    time.sleep(wait_time + jitter)
+                    continue
+
+                raise RuntimeError(f"{provider_name} request failed: {detail}")
+            except requests.exceptions.Timeout as exc:
+                last_error = exc
+                if attempt < self.max_retries - 1:
+                    wait_time = min(self.retry_delay * (2**attempt), max_retry_delay)
+                    logger.warning(
+                        "%s request timed out on attempt %s/%s. Retrying in %.2fs",
+                        provider_name,
+                        attempt + 1,
+                        self.max_retries,
+                        wait_time,
+                    )
+                    time.sleep(wait_time)
+                    continue
+                raise RuntimeError(f"{provider_name} request timed out after {self.max_retries} attempts") from exc
+            except requests.exceptions.RequestException as exc:
+                last_error = exc
+                if attempt < self.max_retries - 1:
+                    wait_time = min(self.retry_delay * (2**attempt), max_retry_delay)
+                    logger.warning(
+                        "%s request failed on attempt %s/%s: %s",
+                        provider_name,
+                        attempt + 1,
+                        self.max_retries,
+                        exc,
+                    )
+                    time.sleep(wait_time)
+                    continue
+                raise RuntimeError(f"{provider_name} request failed: {exc}") from exc
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt < self.max_retries - 1:
+                    wait_time = min(self.retry_delay * (2**attempt), max_retry_delay)
+                    logger.warning(
+                        "%s request hit a transient error on attempt %s/%s: %s",
+                        provider_name,
+                        attempt + 1,
+                        self.max_retries,
+                        exc,
+                    )
+                    time.sleep(wait_time)
+                    continue
+                raise RuntimeError(f"{provider_name} request failed: {exc}") from exc
+
+        if last_error is not None:
+            raise RuntimeError(f"{provider_name} request failed after {self.max_retries} attempts") from last_error
+        raise RuntimeError(f"{provider_name} request failed without a captured error")
+
+    def _extract_error_detail(self, response: requests.Response) -> str:
+        """Extract a useful message from a provider error response."""
+        try:
+            payload = response.json()
+        except ValueError:
+            return response.text.strip() or f"HTTP {response.status_code}"
+
+        if isinstance(payload, dict):
+            error = payload.get("error") or payload.get("message")
+            if isinstance(error, dict):
+                return str(error.get("message") or error.get("code") or error)
+            if error:
+                return str(error)
+        return response.text.strip() or f"HTTP {response.status_code}"
 
     def _synthesize_single(
         self,
@@ -153,6 +279,7 @@ class OpenRouterService:
 
         system_prompt = self._get_system_prompt()
         user_prompt = self._get_user_prompt(transcript, video_title)
+        response_max_tokens = settings.response_max_tokens
 
         for attempt in range(self.max_retries):
             try:
@@ -162,7 +289,7 @@ class OpenRouterService:
                         {"role": "user", "content": user_prompt},
                     ],
                     temperature=0.3,
-                    max_tokens=settings.response_max_tokens,
+                    max_tokens=response_max_tokens,
                 )
                 guide = self._parse_response(content)
 
@@ -173,6 +300,30 @@ class OpenRouterService:
                 )
                 return GuideSynthesisResult(guide=guide, token_usage=usage)
 
+            except _EmptyOpenRouterResponse as e:
+                next_max_tokens = min(
+                    response_max_tokens * 2, MAX_RETRY_RESPONSE_TOKENS
+                )
+                if (
+                    e.finish_reason == "length"
+                    and attempt < self.max_retries - 1
+                    and next_max_tokens > response_max_tokens
+                ):
+                    logger.warning(
+                        "OpenRouter response was cut off for '%s'; retrying with "
+                        "%s max output tokens",
+                        video_title,
+                        next_max_tokens,
+                    )
+                    response_max_tokens = next_max_tokens
+                    continue
+                logger.warning(
+                    "Attempt %s failed for '%s': %s", attempt + 1, video_title, e
+                )
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (2 ** attempt))
+                else:
+                    raise
             except Exception as e:
                 logger.warning(f"Attempt {attempt + 1} failed for '{video_title}': {e}")
                 if attempt < self.max_retries - 1:
@@ -240,6 +391,7 @@ class OpenRouterService:
 
         video_title = video_metadata.get("title", "Unknown Video")
         guides_json = json.dumps([g.model_dump() for g in guides], indent=2)
+        response_max_tokens = settings.response_max_tokens
 
         merge_prompt = f"""You are merging multiple partial summaries of the same video "{video_title}" into one coherent Application Guide.
 
@@ -268,20 +420,67 @@ Return a JSON object with this exact structure:
   "key_timestamps": ["string"]
 }}"""
 
-        try:
-            content, usage = self._chat_completion(
-                messages=[
-                    {"role": "system", "content": "You merge and consolidate technical content summaries."},
-                    {"role": "user", "content": merge_prompt},
-                ],
-                temperature=0.2,
-                max_tokens=settings.response_max_tokens,
-            )
-            return GuideSynthesisResult(guide=self._parse_response(content), token_usage=usage)
+        for attempt in range(self.max_retries):
+            try:
+                content, usage = self._chat_completion(
+                    messages=[
+                        {"role": "system", "content": "You merge and consolidate technical content summaries."},
+                        {"role": "user", "content": merge_prompt},
+                    ],
+                    temperature=0.2,
+                    max_tokens=response_max_tokens,
+                )
+                return GuideSynthesisResult(
+                    guide=self._parse_response(content), token_usage=usage
+                )
+            except _EmptyOpenRouterResponse as e:
+                next_max_tokens = min(
+                    response_max_tokens * 2, MAX_RETRY_RESPONSE_TOKENS
+                )
+                if (
+                    e.finish_reason == "length"
+                    and attempt < self.max_retries - 1
+                    and next_max_tokens > response_max_tokens
+                ):
+                    logger.warning(
+                        "OpenRouter merge response was cut off for '%s'; retrying "
+                        "with %s max output tokens",
+                        video_title,
+                        next_max_tokens,
+                    )
+                    response_max_tokens = next_max_tokens
+                    continue
+                logger.warning(
+                    "Merge attempt %s/%s failed for '%s': %s",
+                    attempt + 1,
+                    self.max_retries,
+                    video_title,
+                    e,
+                )
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (2**attempt))
+                else:
+                    raise RuntimeError(
+                        f"Failed to merge guide chunks for '{video_title}' "
+                        f"after {self.max_retries} attempts"
+                    ) from e
+            except Exception as e:
+                logger.warning(
+                    "Merge attempt %s/%s failed for '%s': %s",
+                    attempt + 1,
+                    self.max_retries,
+                    video_title,
+                    e,
+                )
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay * (2**attempt))
+                else:
+                    raise RuntimeError(
+                        f"Failed to merge guide chunks for '{video_title}' "
+                        f"after {self.max_retries} attempts"
+                    ) from e
 
-        except Exception as e:
-            logger.error(f"Failed to merge guides: {e}")
-            return GuideSynthesisResult(guide=guides[0], token_usage=TokenUsage())
+        raise RuntimeError(f"Failed to merge guide chunks for '{video_title}'")
 
     def _get_system_prompt(self) -> str:
         """Get the system prompt for guide synthesis."""
@@ -353,12 +552,23 @@ Return ONLY a valid JSON object."""
         Returns:
             ApplicationGuide object
         """
-        logger.info(f"Parsing LLM response content: {content}")
+        if not content or not content.strip():
+            raise ValueError("Received empty response from LLM")
+
         try:
             data = json.loads(content)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse JSON response: {e}")
+        except json.JSONDecodeError:
             data = self._extract_json(content)
+
+        if not isinstance(data, dict):
+            raise ValueError("LLM response must be a JSON object")
+
+        if not isinstance(data.get("big_idea"), str) or not data["big_idea"].strip():
+            raise ValueError("LLM response is missing a non-empty big_idea")
+
+        for field in ("key_terms", "apply_5min", "implementation_steps"):
+            if not self._string_list(data.get(field), []):
+                raise ValueError(f"LLM response is missing non-empty {field}")
 
         code_snippets = []
         for snippet in self._as_list(data.get("code_snippets")):
@@ -432,37 +642,26 @@ Return ONLY a valid JSON object."""
         return value[: max_length - 3].rstrip() + "..."
 
     def _extract_json(self, content: str) -> dict:
-        """
-        Attempt to extract and repair JSON from a malformed or truncated response.
-        """
-        import re
+        """Extract a complete JSON object from a response, rejecting truncated output."""
         import json
+        import re
 
-        # Try to find the first '{' and last '}'
-        json_match = re.search(r"\{[\s\S]*\}", content)
-        if json_match:
-            try:
-                return json.loads(json_match.group())
-            except json.JSONDecodeError:
-                pass
-        
-        # If still failed, try to manually "close" the JSON if truncated
-        # This is a basic repair attempt
-        repaired = content.strip()
-        if not repaired.endswith('}'):
-            repaired += '}'
+        cleaned = content.strip()
+        if not cleaned:
+            raise ValueError("Received empty response from LLM")
+
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+
+        json_match = re.search(r"\{[\s\S]*\}", cleaned)
         try:
-            return json.loads(repaired)
-        except json.JSONDecodeError:
-            logger.error("Failed to repair truncated JSON")
-        
-        return {
-            "big_idea": "Failed to parse response: " + content[:100] + "...",
-            "key_terms": ["No key terms extracted"],
-            "apply_5min": ["Review the transcript manually"],
-            "implementation_steps": ["Retry guide generation or review the transcript manually"],
-            "code_snippets": [],
-            "tools_and_apps": [],
-            "resources": [],
-            "key_timestamps": [],
-        }
+            data = json.loads(json_match.group(0) if json_match else cleaned)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"LLM response is not complete valid JSON "
+                f"(line {e.lineno}, column {e.colno})"
+            ) from e
+        if not isinstance(data, dict):
+            raise ValueError("LLM response must be a JSON object")
+        return data

@@ -23,7 +23,7 @@ class APIClient:
         self.candidate_urls = self._build_candidate_urls(configured_base_url)
         self.base_url = self.candidate_urls[0]
         self.session = requests.Session()
-        self.timeout = 300  # 5 minutes for long operations
+        self.timeout = 900
 
     @staticmethod
     def _normalize_url(url: str) -> str:

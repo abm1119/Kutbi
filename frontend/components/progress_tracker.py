@@ -2,6 +2,8 @@
 Progress tracker component for Streamlit UI.
 """
 
+from typing import Optional
+
 import streamlit as st
 
 
@@ -9,7 +11,7 @@ def render_progress(
     current_step: int,
     total_steps: int,
     status_message: str,
-    details: dict = None
+    details: Optional[dict] = None,
 ):
     """
     Render progress indicator.
@@ -73,7 +75,7 @@ class ProgressTracker:
         self.status_text = st.empty()
         self.update_step(0)
 
-    def update_step(self, step: int, message: str = None):
+    def update_step(self, step: int, message: Optional[str] = None):
         """
         Update to a specific step.
 
@@ -88,7 +90,7 @@ class ProgressTracker:
             self.progress_bar.progress(progress)
 
         if self.status_text:
-            msg = message or self.steps[step][0]
+            msg = message if message is not None else self.steps[step][0]
             icon = self.steps[step][1]
             self.status_text.text(f"{icon} {msg}")
 

@@ -57,16 +57,16 @@ class GeminiService(OpenRouterService):
                 "parts": [{"text": system_instruction}],
             }
 
-        response = requests.post(
-            f"{self.base_url}/models/{self.model}:generateContent",
+        response = self._request_with_retries(
+            url=f"{self.base_url}/models/{self.model}:generateContent",
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": self.api_key,
             },
-            json=payload,
+            json_body=payload,
             timeout=settings.request_timeout,
+            provider_name="Gemini",
         )
-        response.raise_for_status()
         data = response.json()
 
         content = self._extract_text(data)

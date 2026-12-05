@@ -21,7 +21,6 @@ from frontend.components.results_display import (
     render_video_selection,
 )
 
-
 st.set_page_config(
     page_title="Kutbi — YouTube to useful knowledge",
     page_icon=str(LOGO_PATH),
@@ -36,6 +35,8 @@ def _initialize_state() -> None:
         "discovery_response": None,
         "discovery_source_input": "",
         "last_results": None,
+        "last_processing_notice": None,
+        "last_processing_error": None,
         "notion_db_input": "",
         "llm_provider_input": "openrouter",
         "llm_model_input": "",
@@ -163,56 +164,89 @@ def _run_processing(
                 llm_model=st.session_state.llm_model_input,
             )
         st.session_state.last_results = response
-        st.session_state.tab_selector = "Results"
-        status.update(label="Guide ready", state="complete", expanded=False)
-        st.toast("Your guide is ready")
-    except Exception as exc:
+        st.session_state.last_processing_error = None
+        successful = [
+            result
+            for result in response.get("results", [])
+            if result.get("status") == "success"
+        ]
+        exported = [
+            result for result in successful if result.get("notion_page_url")
+        ]
+        if not successful:
+            notice = {
+                "level": "warning",
+                "message": "No guides were generated. Review the Results tab for details.",
+            }
+        elif len(exported) == len(successful):
+            count = len(exported)
+            guide_label = "guide was" if count == 1 else "guides were"
+            notice = {
+                "level": "success",
+                "message": (
+                    f"{count} Notion {guide_label} created successfully. "
+                    "See the Results tab for the guide and its link."
+                ),
+            }
+        elif exported:
+            notice = {
+                "level": "info",
+                "message": (
+                    f"{len(exported)} of {len(successful)} generated guides were saved "
+                    "to Notion. See the Results tab for batch details."
+                ),
+            }
+        else:
+            notice = {
+                "level": "info",
+                "message": (
+                    "Your guides were generated, but no Notion page link was returned. "
+                    "See the Results tab for details."
+                ),
+            }
+        st.session_state.last_processing_notice = notice
+        status.update(
+            label="Guides ready" if successful else "Processing complete",
+            state="complete",
+            expanded=False,
+        )
+        st.toast("Your guides are ready" if successful else "Processing complete")
+    except Exception as exc:  # noqa: BLE001
+        st.session_state.last_results = None
+        st.session_state.last_processing_notice = None
+        st.session_state.last_processing_error = str(exc)
         status.update(label="Synthesis failed", state="error", expanded=True)
         st.error(f"We could not finish this guide: {exc}")
-        st.session_state.last_results = None
+        with st.expander("Failure details", expanded=True):
+            st.write(str(exc))
 
 
 def _render_discovery(api_client: APIClient) -> None:
-    """Render the discovery and selection workflow."""
-    with st.container(border=True):
-        st.markdown("### Start with a source")
-        st.caption(
-            "Paste a channel, handle, video URL, or video ID. Kutbi will do the sorting."
-        )
+    """Render the discovery workflow and the review step for discovered videos."""
+    source_input, max_videos = render_channel_input()
 
-        with st.form("discovery_form", border=False):
-            source_input, max_videos = render_channel_input()
-            st.space("small")
-            submitted = st.form_submit_button(
-                "Discover videos",
-                type="primary",
-                icon=":material/search:",
-                width="stretch",
-            )
-
-    if submitted:
-        if not source_input.strip():
-            st.warning("Add a YouTube source to begin.", icon=":material/info:")
-        else:
-            with st.status("Finding the right videos…", expanded=False) as status:
-                try:
-                    response = api_client.discover_videos(
-                        source_input.strip(), max_videos
-                    )
-                    st.session_state.discovery_response = response
-                    st.session_state.discovery_source_input = source_input.strip()
-                    count = len(response.get("videos", []))
-                    status.update(
-                        label=f"{count} video{'s' if count != 1 else ''} ready to review",
-                        state="complete",
-                        expanded=False,
-                    )
-                    st.toast(f"Found {count} videos")
-                except Exception as exc:
-                    status.update(
-                        label="Discovery failed", state="error", expanded=True
-                    )
-                    st.error(f"We could not read that source: {exc}")
+    if st.button(
+        "Discover videos",
+        type="primary",
+        icon=":material/search:",
+        use_container_width=True,
+    ):
+        with st.status("Finding the right videos…", expanded=True) as status:
+            try:
+                response = api_client.discover_videos(source_input.strip(), max_videos)
+                st.session_state.discovery_response = response
+                st.session_state.discovery_source_input = source_input.strip()
+                st.session_state.last_processing_error = None
+                count = len(response.get("videos", []))
+                status.update(
+                    label=f"{count} video{'s' if count != 1 else ''} ready to review",
+                    state="complete",
+                    expanded=False,
+                )
+                st.toast(f"Found {count} videos")
+            except Exception as exc:  # noqa: BLE001
+                status.update(label="Discovery failed", state="error", expanded=True)
+                st.error(f"We could not read that source: {exc}")
 
     discovery = st.session_state.get("discovery_response")
     if not discovery:
@@ -244,6 +278,8 @@ def _render_discovery(api_client: APIClient) -> None:
         st.caption(
             f"{channel_name} · {len(videos)} candidate{'s' if len(videos) != 1 else ''}"
         )
+        if discovery.get("message"):
+            st.info(discovery.get("message"))
 
         selected_video_ids = render_video_selection(discovery)
         st.space("small")
@@ -279,6 +315,15 @@ def _render_discovery(api_client: APIClient) -> None:
         st.caption("03 · Keep")
         st.write("The finished guides are saved as clean, reusable pages in Notion.")
 
+    notice = st.session_state.get("last_processing_notice")
+    if notice:
+        if notice["level"] == "success":
+            st.success(notice["message"], icon=":material/check_circle:")
+        elif notice["level"] == "warning":
+            st.warning(notice["message"], icon=":material/error:")
+        else:
+            st.info(notice["message"], icon=":material/info:")
+
 
 def _render_results() -> None:
     """Render the results workspace or its empty state."""
@@ -288,6 +333,12 @@ def _render_results() -> None:
         st.space("medium")
         render_notion_links(results.get("results", []))
         return
+
+    if st.session_state.get("last_processing_error"):
+        st.warning(
+            f"The last run did not complete: {st.session_state.last_processing_error}",
+            icon=":material/error:",
+        )
 
     with st.container(border=True, horizontal_alignment="center"):
         st.space("medium")
@@ -302,6 +353,7 @@ def _render_results() -> None:
 
 def main() -> None:
     _initialize_state()
+
     api_client = APIClient()
     _render_sidebar(api_client)
     _render_header()
@@ -310,7 +362,6 @@ def main() -> None:
         _render_discovery(api_client)
     else:
         _render_results()
-
 
 if __name__ == "__main__":
     main()
